@@ -1,0 +1,15 @@
+# Jangan commit file game, hasil build, atau data pribadi
+*.apk
+*.apks
+*.xapk
+*.obb
+*.unity3d
+gamedata/*
+!gamedata/PUT_FILES_HERE.txt
+data/
+log.txt
+log*.txt
+shot-*.ppm
+ua_host64
+dist/
+upstream/

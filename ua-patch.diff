@@ -1,0 +1,492 @@
+--- a/runtime/jni/fakejni.h
++++ b/runtime/jni/fakejni.h
+@@ -55,6 +55,12 @@
+ jclass   fj_class_define(const char *name, const char *super_name);
+ jclass   fj_class_find(const char *name);           /* NULL if not defined or placeholder */
+ void     fj_class_implements(const char *name, const char *iface);
++/* a class whose calls nobody implemented go to fn (by method name and signature) before the "UNIMPLEMENTED ->
++ * default" answer: it returns 1 and sets *ret when it answered (an SDK's fluent builder, a listener to be called),
++ * 0 to leave the default. self is the object, or the class for a static call. */
++typedef int (*fj_catchall_fn)(JNIEnv *env, jobject self, const char *name, const char *sig,
++                              const jvalue *args, jvalue *ret);
++void     fj_class_catchall(const char *name, fj_catchall_fn fn);
+ void     fj_class_absent(const char *name);         /* FindClass -> NULL + exception      */
+ const char *fj_class_name(jclass cls);              /* "java/lang/String"                 */
+ jclass   fj_object_class(jobject obj);
+--- a/runtime/jni/fakejni.c
++++ b/runtime/jni/fakejni.c
+@@ -113,6 +113,7 @@
+     int absent;
+     int is_array;
+     unsigned long lookups;
++    fj_catchall_fn catchall;  /* answers for calls nobody implemented (fj_class_catchall) */
+ } fj_class;
+ 
+ typedef struct fj_thread {
+@@ -593,6 +594,16 @@
+     return (c && !c->placeholder && !c->absent) ? (jclass)c : NULL;
+ }
+ 
++void fj_class_catchall(const char *name, fj_catchall_fn fn)
++{
++    fj_init();
++    LOCK();
++    fj_class *c = class_get(name, 0);
++    if (!c) c = (fj_class *)fj_class_define(name, NULL);
++    c->catchall = fn;
++    UNLOCK();
++}
++
+ void fj_class_implements(const char *name, const char *iface)
+ {
+     fj_init();
+@@ -1199,11 +1210,15 @@
+     } else if (o && o->cls == C_Proxy) {
+         r = proxy_invoke(env, o, m, args);
+     } else {
++        int handled = 0;
++        if (t->cls && t->cls->catchall)
++            handled = t->cls->catchall(env, kind == CALL_STATIC ? (jobject)t->cls : self, t->name, t->sig, args, &r);
+         if (!m->warned) {
+             m->warned = 1;
+             char a[1024];
+             fmt_args(&m->ps, args, a, sizeof a);
+-            fj_log("UNIMPLEMENTED call %s.%s%s (%s) -> default", m->cls->name, m->name, m->sig, a);
++            fj_log("%s call %s.%s%s (%s) -> %s", handled ? "ANSWERED" : "UNIMPLEMENTED", m->cls->name, m->name, m->sig, a,
++                   handled ? "by the class's catch-all" : "default");
+         }
+     }
+     if (g_trace && m->ps.ret != 'V') {
+@@ -1644,6 +1659,77 @@
+     return r;
+ }
+ 
++/* ---- The method a JVM's reflection would find ---------------------------------------------------------------
++ * Unity's AndroidJavaObject.Call/CallStatic names the runtime class of each argument in the signature it asks
++ * for ("Lcom.unity3d.player.UnityPlayerActivity;" where the method takes an Activity or a Context; "Ljava/lang/Object;"
++ * for a null, and as the return type of a call that wants an AndroidJavaObject) and falls back to reflection when
++ * that exact signature is not there. The same here: when nothing has the exact signature, a defined method of the
++ * same name and static-ness whose parameters take each argument (the same primitive, or an object of that class or
++ * a subclass; a null/Object argument fits any object) and whose return is of the same kind (the requested return
++ * is the class or a super of the defined one; Object fits any object). */
++static const char *lz_type(const char *p, char *buf, size_t cap)
++{
++    if (!*p || *p == ')') return NULL;
++    const char *s = p;
++    while (*p == '[') p++;
++    if (*p == 'L') { while (*p && *p != ';') p++; if (*p) p++; }
++    else if (*p) p++;
++    size_t n = (size_t)(p - s);
++    if (n >= cap) n = cap - 1;
++    memcpy(buf, s, n);
++    buf[n] = 0;
++    return p;
++}
++static void lz_name(const char *t, char *out, size_t cap)   /* "Lcom.a.B;" -> "com/a/B"; arrays stay as they are */
++{
++    size_t n = 0;
++    if (t[0] == 'L') { t++; for (; *t && *t != ';' && n + 1 < cap; t++) out[n++] = *t == '.' ? '/' : *t; }
++    else for (; *t && n + 1 < cap; t++) out[n++] = *t == '.' ? '/' : *t;
++    out[n] = 0;
++}
++static int lz_type_ok(const char *req, const char *def, int is_ret)
++{
++    if (!strcmp(req, def)) return 1;
++    int ro = req[0] == 'L' || req[0] == '[', dobj = def[0] == 'L' || def[0] == '[';
++    if (!ro || !dobj) return 0;                                  /* a primitive must be the same */
++    char rn[256], dn[256];
++    lz_name(req, rn, sizeof rn);
++    lz_name(def, dn, sizeof dn);
++    if (!strcmp(rn, dn)) return 1;
++    if (!is_ret && (!strcmp(rn, "java/lang/Object") || !strcmp(dn, "java/lang/Object"))) return 1;
++    if (is_ret && !strcmp(rn, "java/lang/Object")) return 1;
++    if (req[0] == '[' || def[0] == '[') return 0;
++    fj_class *rc = class_get(rn, 0), *dc = class_get(dn, 0);
++    if (!rc || !dc) return 0;
++    return is_ret ? class_is_sub(dc, rc, 0) : class_is_sub(rc, dc, 0);
++}
++static int lz_sig_ok(const char *req, const char *def)
++{
++    if (*req != '(' || *def != '(') return 0;
++    const char *a = req + 1, *b = def + 1;
++    char ta[320], tb[320];
++    for (;;) {
++        const char *na = lz_type(a, ta, sizeof ta), *nb = lz_type(b, tb, sizeof tb);
++        if (!na || !nb) { if (na || nb) return 0; break; }
++        if (!lz_type_ok(ta, tb, 0)) return 0;
++        a = na; b = nb;
++    }
++    if (*a != ')' || *b != ')') return 0;
++    if (!lz_type(a + 1, ta, sizeof ta) || !lz_type(b + 1, tb, sizeof tb)) return 0;
++    return lz_type_ok(ta, tb, 1);
++}
++static fj_method *method_find_loose(fj_class *c, const char *name, const char *sig, int is_static, int depth)
++{
++    if (!c || depth > 64) return NULL;
++    for (fj_method *m = c->methods; m; m = m->next)
++        if (!m->placeholder && m->is_static == is_static && !strcmp(m->name, name) && lz_sig_ok(sig, m->sig)) return m;
++    fj_method *r = method_find_loose(c->super, name, sig, is_static, depth + 1);
++    if (r) return r;
++    for (fj_iface *i = c->ifaces; i; i = i->next)
++        if ((r = method_find_loose(i->cls, name, sig, is_static, depth + 1))) return r;
++    return NULL;
++}
++
+ static jmethodID get_method(jclass cls, const char *name, const char *sig, int is_static, const char *api)
+ {
+     fj_class *c = CL(cls);
+@@ -1651,6 +1737,11 @@
+     LOCK();
+     int ctor = !strcmp(name, "<init>");
+     fj_method *m = ctor ? method_in(c, name, sig, is_static) : method_find(c, name, sig, is_static, 0);
++    if (!m && !ctor && !method_in(c, name, sig, is_static)) {
++        m = method_find_loose(c, name, sig, is_static, 0);
++        static int nlog;
++        if (m && nlog++ < 60) fj_log("method %s.%s%s: the defined %s%s is used", c->name, name, sig, m->name, m->sig);
++    }
+     if (!m) {
+         m = method_in(c, name, sig, is_static);
+         if (!m) {
+--- a/runtime/jni/up_services.c
++++ b/runtime/jni/up_services.c
+@@ -609,6 +609,111 @@
+ H(ci_iv)      { cipher_ctx *c = fj_data(self); return fj_l(c && c->mode != C_ECB ? bytes(c->iv, 16) : NULL); }
+ H(ci_block_size) { return fj_i(16); }
+ 
++/* ---- Ad and store SDKs of a phone without Google services ------------------------------------------
++ * Google Mobile Ads (AdMob), Unity Ads and Voxel Busters' Essential Kit (billing, cloud save, game services: its
++ * Java half is in the APK, which does not run). Their C# reaches them through AndroidJavaObject: a call nobody
++ * answers returns null, which breaks the fluent builders (builder = builder.Call(...) is null for the next call:
++ * a NullReferenceException that ends the game's start-up) and leaves every listener waiting for a callback that
++ * never comes (a start-up that waits for the ad SDK, the store or the sign-in stays on its fade to black).
++ * Answered as such a phone answers: the builder returns itself, the ads SDK reports itself initialised with no
++ * adapters, Unity Ads, the store, cloud save and the sign-in report a failure. Nothing is granted: no purchase,
++ * no sign-in, no ad. Each class's methods not named here keep the default answer. */
++#define ADS "com/google/android/gms/ads"
++#define EK  "com/voxelbusters/essentialkit"
++enum { SVC_ADS_INIT, SVC_UNITY_ADS_FAIL, SVC_EK_FAILURE, SVC_EK_FAILED_STR };
++struct svc_call { jobject listener; int kind; };
++static void svc_cb(void *p)
++{
++    struct svc_call *c = p;
++    fj_push_frame();
++    switch (c->kind) {
++    case SVC_ADS_INIT:
++        fj_call(c->listener, "onInitializationComplete", "(L" ADS "/initialization/InitializationStatus;)V",
++                fj_new_by_name(ADS "/initialization/InitializationStatus", NULL, NULL));
++        break;
++    case SVC_UNITY_ADS_FAIL:
++        fj_call(c->listener, "onInitializationFailed",
++                "(Lcom/unity3d/ads/UnityAds$UnityAdsInitializationError;Ljava/lang/String;)V",
++                fj_new_by_name("com/unity3d/ads/UnityAds$UnityAdsInitializationError", NULL, NULL),
++                fj_string("Unity Ads is not available on this device"));
++        break;
++    case SVC_EK_FAILURE:
++        fj_call(c->listener, "onFailure", "(L" EK "/utilities/common/ErrorInfo;)V",
++                fj_new_by_name(EK "/utilities/common/ErrorInfo", NULL, NULL));
++        break;
++    case SVC_EK_FAILED_STR:
++        fj_call(c->listener, "onFailed", "(Ljava/lang/String;)V", fj_string("Google Play Games is not on this device"));
++        break;
++    }
++    fj_pop_frame();
++    fj_release(c->listener);
++    free(c);
++}
++static void svc_post(jobject listener, int kind)
++{
++    if (!listener) return;
++    struct svc_call *c = malloc(sizeof *c);
++    if (!c) return;
++    *c = (struct svc_call){ fj_global(listener), kind };
++    looper_post(&L_ui, svc_cb, c, NULL, 0);
++}
++/* the last object argument of a call (the listener of ...initialize(..., listener)), from its signature */
++static jobject last_obj_arg(const char *sig, const jvalue *a)
++{
++    jobject last = NULL;
++    int i = 0;
++    for (const char *p = sig + 1; *p && *p != ')'; i++) {
++        while (*p == '[') p++;
++        if (*p == 'L') { while (*p && *p != ';') p++; }
++        if (*p) p++;
++        last = a[i].l;
++    }
++    return last;
++}
++static int ads_builder_any(JNIEnv *env, jobject self, const char *name, const char *sig, const jvalue *a, jvalue *r)
++{
++    const char *rt = strrchr(sig, ')');
++    if (!strcmp(name, "build")) { *r = fj_l(fj_new_by_name(ADS "/RequestConfiguration", NULL, NULL)); return 1; }
++    if (rt && rt[1] == 'L') { *r = fj_l(self); return 1; }      /* a fluent setter returns the builder */
++    return 0;
++}
++static int ads_any(JNIEnv *env, jobject self, const char *name, const char *sig, const jvalue *a, jvalue *r)
++{
++    if (strcmp(name, "initialize")) return 0;
++    up_log("Google Mobile Ads: initialize answers at once, with no adapters");
++    svc_post(last_obj_arg(sig, a), SVC_ADS_INIT);
++    return 1;
++}
++H(ads_status_map) { return fj_l(fj_new_by_name("java/util/HashMap", NULL, NULL)); }
++static int unity_ads_any(JNIEnv *env, jobject self, const char *name, const char *sig, const jvalue *a, jvalue *r)
++{
++    if (strcmp(name, "initialize")) return 0;
++    up_log("Unity Ads: initialize reports a failure");
++    svc_post(last_obj_arg(sig, a), SVC_UNITY_ADS_FAIL);
++    return 1;
++}
++static int ek_billing_any(JNIEnv *env, jobject self, const char *name, const char *sig, const jvalue *a, jvalue *r)
++{
++    if (strcmp(name, "fetchProductDetails")) return 0;
++    up_log("Essential Kit billing: fetchProductDetails reports a failure (no store)");
++    svc_post(last_obj_arg(sig, a), SVC_EK_FAILURE);
++    return 1;
++}
++static int ek_cloud_any(JNIEnv *env, jobject self, const char *name, const char *sig, const jvalue *a, jvalue *r)
++{
++    if (strcmp(name, "initialise")) return 0;
++    up_log("Essential Kit cloud services: initialise reports a failure (no Play Games)");
++    svc_post(last_obj_arg(sig, a), SVC_EK_FAILED_STR);
++    return 1;
++}
++static int ek_games_any(JNIEnv *env, jobject self, const char *name, const char *sig, const jvalue *a, jvalue *r)
++{
++    if (strcmp(name, "authenticate")) return 0;
++    up_log("Essential Kit game services: authenticate reports a failure (no Play Games)");
++    svc_post(last_obj_arg(sig, a), SVC_EK_FAILURE);
++    return 1;
++}
++
+ void up_services_register(void)
+ {
+     /* Play Billing */
+@@ -785,4 +890,23 @@
+     CLS("java/security/InvalidKeyException", "java/lang/Exception");
+     CLS("javax/crypto/BadPaddingException", "java/lang/Exception");
+     CLS("javax/crypto/IllegalBlockSizeException", "java/lang/Exception");
++
++    /* AdMob, Unity Ads, Essential Kit */
++    CLS(ADS "/RequestConfiguration", NULL);
++    CLS(ADS "/RequestConfiguration$Builder", NULL);
++    fj_class_catchall(ADS "/RequestConfiguration$Builder", ads_builder_any);
++    CLS(ADS "/MobileAds", NULL);
++    fj_class_catchall(ADS "/MobileAds", ads_any);
++    CLS(ADS "/initialization/InitializationStatus", NULL);
++    M(ADS "/initialization/InitializationStatus", "getAdapterStatusMap", "()Ljava/util/Map;", ads_status_map);
++    CLS("com/unity3d/ads/UnityAds", NULL);
++    CLS("com/unity3d/ads/UnityAds$UnityAdsInitializationError", NULL);
++    fj_class_catchall("com/unity3d/ads/UnityAds", unity_ads_any);
++    CLS(EK "/utilities/common/ErrorInfo", NULL);
++    CLS(EK "/billingservices/providers/google/GoogleBillingServices", NULL);
++    fj_class_catchall(EK "/billingservices/providers/google/GoogleBillingServices", ek_billing_any);
++    CLS(EK "/cloudservices/CloudServices", NULL);
++    fj_class_catchall(EK "/cloudservices/CloudServices", ek_cloud_any);
++    CLS(EK "/gameservices/GameServices", NULL);
++    fj_class_catchall(EK "/gameservices/GameServices", ek_games_any);
+ }
+--- a/runtime/host/ua_host.c
++++ b/runtime/host/ua_host.c
+@@ -770,6 +770,13 @@
+     cfg.width = ANativeWindow_getWidth(win);
+     cfg.height = ANativeWindow_getHeight(win);
+     cfg.density_dpi = 160;
++    // UA_DENSITY_DPI=<80..640>: the DPI Unity is told. A player set to scale its resolution to a target DPI
++    // (Android "Fixed DPI") draws at target/dpi of the window where that is below 1 (140 at 160 dpi: 87.5 %,
++    // and a software scaling blit); a DPI at or under the target keeps the window's own size.
++    if (getenv("UA_DENSITY_DPI") && atoi(getenv("UA_DENSITY_DPI")) >= 80 && atoi(getenv("UA_DENSITY_DPI")) <= 640) {
++        cfg.density_dpi = atoi(getenv("UA_DENSITY_DPI"));
++        fprintf(stderr, "[host] density %d dpi (UA_DENSITY_DPI)\n", cfg.density_dpi);
++    }
+     cfg.refresh_rate = display_refresh_rate() > 0 ? (float)display_refresh_rate() : 60.f;
+     android_vsync_set_refresh_rate(cfg.refresh_rate);   // the NDK's and Java's Choreographer: one clock
+     // 2021.1+ Android players pace at targetFrameRate only (-1: 30 fps); converted desktop data gets
+--- a/runtime/host/fbdev.c
++++ b/runtime/host/fbdev.c
+@@ -668,8 +668,16 @@
+ static void set_crop(int w, int h)
+ {
+     int cw = 0, ch = 0;
++    // UA_NO_CROP=1: never crop the pans to a smaller window (a driver whose surface stays the screen's size
++    // when a game asks for a smaller one: the display engine would show only the top left part, enlarged)
++    static int no_crop = -1;
++    if (no_crop < 0) {
++        const char *e = getenv("UA_NO_CROP");
++        no_crop = e && *e == '1';
++        if (no_crop) fprintf(stderr, "[fbdev] UA_NO_CROP: the pans always show the whole buffer\n");
++    }
+     // (the GPU scaler draws the smaller window over the whole screen: no crop)
+-    if (!g_gw && g_fb_w > 0 && w > 0 && h > 0 && w <= g_fb_w && h <= g_fb_h && (w < g_fb_w || h < g_fb_h)) { cw = w; ch = h; }
++    if (!no_crop && !g_gw && g_fb_w > 0 && w > 0 && h > 0 && w <= g_fb_w && h <= g_fb_h && (w < g_fb_w || h < g_fb_h)) { cw = w; ch = h; }
+     if (cw == g_cw && ch == g_ch) return;
+     g_cw = cw;
+     g_ch = ch;
+--- a/runtime/host/pointer.c
++++ b/runtime/host/pointer.c
+@@ -80,6 +80,23 @@
+ static struct { int pad_key; int dir; int key; int down; } keymap[MAX_MAP];   // dir: 1-4 the d-pad (up, down, left, right), 5-8 the left stick, or 0
+ static int nkeymap, kb_dev;
+ static int swap_key, swapped;               // UA_DPAD_SWAP
++
++/* ---- touch map: pad controls as fingers at fixed points (UA_TOUCHMAP) -------------------------------
++ * For a game made for a touchscreen (an on-screen stick and buttons, several fingers at once) that has no
++ * pad support of its own. UA_TOUCHMAP=lstick@<x>/<y>/<r>,a@<x>/<y>,b@<x>/<y>,... with x, y as fractions of the
++ * screen and r (a stick's reach) as a fraction of its height (default 0.12):
++ *   lstick | rstick | dpad @x/y/r   the stick (or d-pad) is an on-screen stick: past a small dead zone a finger
++ *                                   goes down at x/y and follows the stick out to r, and is lifted when it is let go
++ *   a, b, x, y, l1, r1, ... @x/y   the button holds a finger down at x/y while it is held
++ * It is in force while pointer mode is off (UA_POINTER_TOGGLE flips between the cursor and the touch map), or
++ * always without UA_POINTER. The controls it uses no longer reach the game as the pad's. */
++#define TM_MAX 12
++#define TF_MAX 10                           // = UP_MAX_POINTERS (the most fingers a touch event carries)
++static void parse_touchmap(const char *spec);
++static struct { int kind; int key; double x, y, r; int down; } tm[TM_MAX];   // kind: 1 button, 2 lstick, 3 rstick, 4 dpad
++static int tm_n;
++static struct { int id, owner; float x, y; } tf[TF_MAX];            // the fingers down, in the order they went down
++static int tf_n;
+ enum { DS_OFF, DS_ALWAYS, DS_AUTO };
+ static int dstick, dstick_both, dstick_on = 1; // UA_DPAD_STICK; dstick_on: UA_DPAD_SWAP's toggle of it
+ static unsigned char no_lstick[MAX_SLOTS];  // pads whose mapping has no left stick (UA_DPAD_STICK=auto)
+@@ -249,6 +266,8 @@
+         if (swap_key) fprintf(stderr, "[input] %s %s\n", sw, dstick ? "turns the d-pad's left stick off and on" : "swaps the d-pad and the left stick");
+         else fprintf(stderr, "[input] UA_DPAD_SWAP: unknown button %s\n", sw);
+     }
++    const char *tms = getenv("UA_TOUCHMAP");
++    if (tms && *tms) parse_touchmap(tms);
+     const char *e = getenv("UA_POINTER");
+     if (!e || !*e || !strcmp(e, "0")) return 0;
+     P.events = !strcasecmp(e, "touch") ? EV_TOUCH : EV_MOUSE;
+@@ -294,6 +313,101 @@
+ int pointer_enabled(void) { return P.events && P.on; }
+ int pointer_in_shots(void) { return P.in_shots; }
+ 
++/* ---- the touch map's fingers ------------------------------------------------------------------ */
++static void tf_send(int action)
++{
++    int ids[TF_MAX];
++    float x[TF_MAX], y[TF_MAX];
++    for (int i = 0; i < tf_n; i++) { ids[i] = tf[i].id; x[i] = tf[i].x; y[i] = tf[i].y; }
++    up_inject_touch(action, tf_n, ids, x, y);
++}
++static int tf_find(int owner)
++{
++    for (int i = 0; i < tf_n; i++) if (tf[i].owner == owner) return i;
++    return -1;
++}
++static void tf_down(int owner, float x, float y)
++{
++    if (tf_find(owner) >= 0 || tf_n >= TF_MAX) return;
++    int id = 0;
++    for (;;) { int used = 0; for (int i = 0; i < tf_n; i++) if (tf[i].id == id) used = 1; if (!used) break; id++; }
++    tf[tf_n].id = id; tf[tf_n].owner = owner; tf[tf_n].x = x; tf[tf_n].y = y;
++    tf_n++;
++    tf_send(tf_n == 1 ? UP_ACTION_DOWN : (UP_ACTION_POINTER_DOWN | ((tf_n - 1) << 8)));
++}
++static void tf_move(int owner, float x, float y)
++{
++    int i = tf_find(owner);
++    if (i < 0 || (fabsf(tf[i].x - x) < 1.f && fabsf(tf[i].y - y) < 1.f)) return;
++    tf[i].x = x; tf[i].y = y;
++    tf_send(UP_ACTION_MOVE);
++}
++static void tf_up(int owner)
++{
++    int i = tf_find(owner);
++    if (i < 0) return;
++    tf_send(tf_n == 1 ? UP_ACTION_UP : (UP_ACTION_POINTER_UP | (i << 8)));
++    memmove(&tf[i], &tf[i + 1], (size_t)(tf_n - i - 1) * sizeof tf[0]);
++    tf_n--;
++}
++static void tm_release(void)
++{
++    for (int i = 0; i < tm_n; i++) if (tm[i].down) { tf_up(i); tm[i].down = 0; }
++}
++static int tm_key(int keycode, int down)
++{
++    for (int i = 0; i < tm_n; i++)
++        if (tm[i].kind == 1 && tm[i].key == keycode)
++        {
++            if (down && !tm[i].down) { tf_down(i, (float)tm[i].x, (float)tm[i].y); tm[i].down = 1; }
++            else if (!down && tm[i].down) { tf_up(i); tm[i].down = 0; }
++            return 1;
++        }
++    return 0;
++}
++// the on-screen sticks: the stick's axes (v[0], v[1] left; v[2], v[3] right; v[4], v[5] the d-pad) are taken
++static void tm_axes(float *v)
++{
++    for (int i = 0; i < tm_n; i++)
++    {
++        if (tm[i].kind < 2) continue;
++        int a = tm[i].kind == 2 ? 0 : tm[i].kind == 3 ? 2 : 4;
++        double sx = v[a], sy = v[a + 1], m = sqrt(sx * sx + sy * sy);
++        v[a] = v[a + 1] = 0;
++        if (m > 1) { sx /= m; sy /= m; m = 1; }
++        float px_ = (float)(tm[i].x + sx * tm[i].r), py_ = (float)(tm[i].y + sy * tm[i].r);
++        if (!tm[i].down)
++        {
++            if (m <= 0.35) continue;
++            tf_down(i, (float)tm[i].x, (float)tm[i].y);        // a finger on the stick's centre, then out to where it points
++            tm[i].down = 1;
++        }
++        else if (m < 0.2) { tf_up(i); tm[i].down = 0; continue; }
++        tf_move(i, px_, py_);
++    }
++}
++static void parse_touchmap(const char *spec)
++{
++    char b[512], *save;
++    snprintf(b, sizeof b, "%s", spec);
++    for (char *t = strtok_r(b, ", ", &save); t && tm_n < TM_MAX; t = strtok_r(NULL, ", ", &save))
++    {
++        char *at = strchr(t, '@');
++        double x = -1, y = -1, r = 0.12;
++        if (!at) { fprintf(stderr, "[input] UA_TOUCHMAP: %s: want <control>@<x>/<y>\n", t); continue; }
++        *at = 0;
++        int n = sscanf(at + 1, "%lf/%lf/%lf", &x, &y, &r);
++        if (n < 2 || x < 0 || x > 1 || y < 0 || y > 1) { fprintf(stderr, "[input] UA_TOUCHMAP: %s@%s: want fractions 0..1\n", t, at + 1); continue; }
++        int kind = !strcasecmp(t, "lstick") ? 2 : !strcasecmp(t, "rstick") ? 3 : !strcasecmp(t, "dpad") ? 4 : 1;
++        int key = kind == 1 ? pad_button(t) : 0;
++        if (kind == 1 && !key) { fprintf(stderr, "[input] UA_TOUCHMAP: unknown control %s\n", t); continue; }
++        tm[tm_n].kind = kind; tm[tm_n].key = key; tm[tm_n].down = 0;
++        tm[tm_n].x = x * (P.width - 1); tm[tm_n].y = y * (P.height - 1); tm[tm_n].r = r * P.height;
++        tm_n++;
++    }
++    if (tm_n) fprintf(stderr, "[input] touch map: %d pad controls are fingers on the screen\n", tm_n);
++}
++
+ /* ---- events ----------------------------------------------------------------------------------- */
+ static void send_move(void)
+ {
+@@ -338,9 +452,10 @@
+         memset(pressed, 0, sizeof pressed);
+         if (P.events == EV_MOUSE) up_inject_mouse(P.mouse_dev, UP_ACTION_HOVER_EXIT, 0, (float)lround(px), (float)lround(py), 0, 0);
+     }
++    if (on) tm_release();                       // the touch map's fingers are lifted when the cursor comes back
+     P.on = on;
+     shown = on;
+-    fprintf(stderr, "[input] pointer mode %s\n", on ? "on" : "off");
++    fprintf(stderr, "[input] pointer mode %s%s\n", on ? "on" : "off", !on && tm_n ? " (touch map)" : "");
+     if (on) { sent_x = sent_y = -1; t_moved = now_s(); send_move(); }
+ }
+ 
+@@ -402,9 +517,9 @@
+     if (swap_key && keycode == swap_key) { if (down) set_swapped(dstick ? dstick_on : !swapped); return 1; }
+     for (int i = 0; i < nkeymap; i++)
+         if (keymap[i].pad_key == keycode) { key_set(i, down); return 1; }
+-    if (!P.events) return 0;
++    if (!P.events) return tm_key(keycode, down);
+     if (P.toggle_key && keycode == P.toggle_key) { if (down) set_on(!P.on); return 1; }
+-    if (!P.on) return 0;
++    if (!P.on) return tm_key(keycode, down);
+     for (int i = 0; i < P.nbuttons; i++)
+         if (P.buttons[i].key == keycode)
+         {
+@@ -443,6 +558,7 @@
+     if (swapped) { float t = v[0]; v[0] = v[4]; v[4] = t; t = v[1]; v[1] = v[5]; v[5] = t; }
+     dpad_stick(slot, v);
+     keymap_hat(v);
++    if (tm_n && !(P.events && P.on)) tm_axes(v);
+     if (!P.events) return;
+     stick[slot][0] = stick[slot][1] = hat[slot][0] = hat[slot][1] = scroll_y[slot] = 0;
+     if (!P.on) return;

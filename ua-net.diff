@@ -1,0 +1,48 @@
+--- a/runtime/jni/up_android.c
++++ b/runtime/jni/up_android.c
+@@ -10,6 +10,7 @@
+ 
+ #include <dirent.h>
+ #include <errno.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <zlib.h>
+ #include <string.h>
+@@ -28,6 +29,28 @@
+ H(h_self)  { return fj_l(self); }
+ H(h_obj)   { return fj_l(*(jobject *)ud); }               /* ud = &g_xxx */
+ H(h_str)   { return fj_l(fj_string((const char *)ud)); }
++
++/* Application.internetReachability: report the network the device really has. The network counts as reachable
++ * only when a default route exists through an interface other than lo (/proc/net/route, flags UP+GATEWAY).
++ * Nothing is faked: with no real route it stays NotReachable (0). UA_NET=off forces 0. */
++H(up_net_reach)
++{
++    const char *o = getenv("UA_NET");
++    if (o && !strcmp(o, "off")) return fj_i(0);
++    int up = 0;
++    FILE *f = fopen("/proc/net/route", "r");
++    if (f) {
++        char line[256], ifn[32];
++        unsigned long dest, gw;
++        unsigned flags;
++        if (fgets(line, sizeof line, f))                       /* header */
++            while (fgets(line, sizeof line, f))
++                if (sscanf(line, "%31s %lx %lx %x", ifn, &dest, &gw, &flags) == 4 &&
++                    dest == 0 && (flags & 3) == 3 && strcmp(ifn, "lo")) { up = 1; break; }
++        fclose(f);
++    }
++    return fj_i(up ? 2 : 0);                                   /* 2 = ReachableViaLocalAreaNetwork */
++}
+ H(h_strp)  { return fj_l(fj_string(*(const char **)ud)); } /* ud = &UPC.xxx */
+ 
+ #define M(c, n, s, f)       fj_method_define(c, n, s, 0, f, NULL)
+@@ -1944,7 +1967,7 @@
+     M(UP_CLS, "requestUserAuthorization", "(Ljava/lang/String;)V", h_void);   /* every permission is granted */
+     M(UP_CLS, "skipPermissionsDialog", "()Z", h_false);
+     M(UP_CLS, "getLaunchURL", "()Ljava/lang/String;", h_null);                /* no deep link */
+-    M(UP_CLS, "getNetworkConnectivity", "()I", h_int);                        /* NetworkReachability.NotReachable */
++    M(UP_CLS, "getNetworkConnectivity", "()I", up_net_reach);                   /* real network, see up_net_reach */
+     M(UP_CLS, "getNetworkProxySettings", "(Ljava/lang/String;)Ljava/lang/String;", h_null);
+     M(UP_CLS, "isUaaLUseCase", "()Z", h_false);                               /* a game, not Unity as a Library */
+     M(UP_CLS, "getUaaLLaunchProcessType", "()I", h_int);

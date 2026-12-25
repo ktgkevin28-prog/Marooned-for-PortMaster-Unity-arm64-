@@ -1,0 +1,58 @@
+name: Build patched ua_host (arm64)
+
+# Jalankan manual: tab Actions -> "Build patched ua_host (arm64)" -> Run workflow.
+# Repo ini TIDAK berisi source runtime. Workflow mengambil upstream (wild1walker/portmaster-unity),
+# menerapkan ua-patch.diff lalu ua-net.diff, dan membangun di runner arm64 GitHub (native, tanpa emulasi).
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Branch, tag, atau commit hash upstream. Disarankan hash commit yang dipakai saat patch dibuat."
+        default: main
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: Ambil repo ini (patch)
+        uses: actions/checkout@v4
+
+      - name: Ambil upstream portmaster-unity
+        uses: actions/checkout@v4
+        with:
+          repository: wild1walker/portmaster-unity
+          ref: ${{ inputs.upstream_ref }}
+          path: upstream
+          submodules: recursive
+
+      - name: Catat commit upstream
+        run: git -C upstream log -1 --format='upstream %H %s'
+
+      - name: Terapkan patch (ua-patch.diff, lalu ua-net.diff)
+        working-directory: upstream
+        run: |
+          patch -p1 < ../ua-patch.diff
+          patch -p1 < ../ua-net.diff
+          git status --short
+
+      - name: Build runtime (docker, arm64)
+        working-directory: upstream
+        run: |
+          docker version
+          sh runtime/build.sh
+
+      - name: Kumpulkan hasil
+        run: |
+          mkdir -p dist
+          cp upstream/runtime/host/out/arm64/ua_host dist/ua_host64
+          file dist/ua_host64 || true
+          sha256sum dist/ua_host64
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ua_host64
+          path: dist/ua_host64
+          if-no-files-found: error
